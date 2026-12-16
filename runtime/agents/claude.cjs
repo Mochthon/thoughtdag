@@ -121,8 +121,9 @@ const PROMPT_ARG_MAX = process.platform === 'win32' ? 16 * 1024 : 96 * 1024;
 
 /** The arguments that carry a turn's prompt for a CLI that reads it from
  *  the command line because its stdin is the approval channel: images as
- *  attachment files, then the prompt as the last argument after `--`, so a
- *  prompt that starts with '-' is never read as a flag. A prompt too long
+ *  attachment files, then the prompt as the last argument after `--`, with
+ *  a leading space when it starts with '-' (Qoder's parser reads such an
+ *  argument as a flag even after `--`). A prompt too long
  *  for one argument is written to a file the argument asks the agent to
  *  read. The files sit under <cwd>/.thoughtdag/turns/<runId>/ (the fs
  *  snapshot skips .thoughtdag) and are removed when the turn ends. */
@@ -144,6 +145,7 @@ async function argvPrompt(profile, cwd, runId, req, scratch) {
     await fsp.writeFile(file, prompt);
     prompt = `This request is too long for the command line, so it is in the file ${file}. Read that whole file first, then do what it asks.`;
   }
+  if (prompt.startsWith('-')) prompt = ` ${prompt}`;
   out.push('--', prompt);
   return out;
 }
