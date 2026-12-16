@@ -132,6 +132,15 @@ export class ClaudeSessionCollector {
   private cwd: string | null = null;
   // decided by the first message line: what kind of file this is
   private mode: 'main' | 'sidechain' | null = null;
+  // Qoder opens its transcripts with a `workspace-directories` event, a
+  // type Claude Code never writes — the one line that tells them apart
+  private sawQoderOpen = false;
+
+  /** Qoder writes the SAME line shapes as Claude Code, so one collector
+   *  reads both; `runner` names whose transcript this is. A 'qoder'
+   *  collector answers only once Qoder's opening event went by, so it
+   *  never claims a Claude Code file. */
+  constructor(private readonly runner: 'claude-code' | 'qoder' = 'claude-code') {}
 
   feedLine(raw: string): void {
     const t = raw.trim();
@@ -154,6 +163,7 @@ export class ClaudeSessionCollector {
   }
 
   private feed(line: SessionLine): void {
+    if ((line as { type?: string }).type === 'workspace-directories') this.sawQoderOpen = true;
     if (line.type === 'custom-title' && line.customTitle) this.customTitle = line.customTitle;
     if (line.type === 'summary' && line.summary && !this.summary) this.summary = line.summary;
     if (line.slug && !this.slug) this.slug = line.slug;
@@ -269,15 +279,21 @@ export class ClaudeSessionCollector {
     return { sessionId: this.sessionId, title, turns: dropSelfCommandTurns(this.turns), ...(this.cwd ? { cwd: this.cwd } : {}) };
   }
 
+  /** Whether this file is the collector's runner's own: always for
+   *  claude-code, for qoder only once its opening event went by. */
+  get recognized(): boolean { return this.runner !== 'qoder' || this.sawQoderOpen; }
+
   toConversation(): ImportableConversation | null {
+    if (!this.recognized) return null;
     const s = this.finish();
     if (!s || s.turns.length === 0) return null;
+    const runner = this.runner;
     return {
       title: s.title,
       messageCount: s.turns.length,
-      source: 'claude-code',
+      source: runner,
       sessionId: s.sessionId,
-      build: () => buildGraphFromTurns(s.turns, s.sessionId, s.cwd),
+      build: () => buildGraphFromTurns(s.turns, s.sessionId, s.cwd, runner),
       adopt: (subs) => adoptSubagentSessions(s.turns, subs),
     };
   }
@@ -287,12 +303,12 @@ export class ClaudeSessionCollector {
     const s = this.finish();
     if (!s || s.turns.length === 0 || this.mode !== 'sidechain') return null;
     const first = s.turns[0];
-    return { runner: 'claude-code', sessionId: s.sessionId, firstQuestion: this.firstQuestion ?? first.question, turns: s.turns, ...(s.cwd ? { cwd: s.cwd } : {}), ...(first.at ? { at: first.at } : {}) };
+    return { runner: this.runner, sessionId: s.sessionId, firstQuestion: this.firstQuestion ?? first.question, turns: s.turns, ...(s.cwd ? { cwd: s.cwd } : {}), ...(first.at ? { at: first.at } : {}) };
   }
 }
 
-function collectFromText(text: string): ClaudeSessionCollector {
-  const c = new ClaudeSessionCollector();
+function collectFromText(text: string, runner: 'claude-code' | 'qoder' = 'claude-code'): ClaudeSessionCollector {
+  const c = new ClaudeSessionCollector(runner);
   for (const raw of text.split('\n')) c.feedLine(raw);
   return c;
 }
@@ -305,7 +321,7 @@ function noteNode(text: string): ThoughtNode {
   return n;
 }
 
-function buildGraphFromTurns(turns: Turn[], sessionId: string, cwd?: string): { nodes: ThoughtNode[]; edges: ThoughtEdge[] } {
+function buildGraphFromTurns(turns: Turn[], sessionId: string, cwd?: string, runner: 'claude-code' | 'qoder' = 'claude-code'): { nodes: ThoughtNode[]; edges: ThoughtEdge[] } {
   const origin = cwd ? { cwd } : {};
   // faithful projection: EVERY turn imports — no tail cap. Long sessions
   // stay navigable through the zoom tiers (map plaques, glyphs), and
@@ -331,17 +347,17 @@ function buildGraphFromTurns(turns: Turn[], sessionId: string, cwd?: string): { 
       const note = noteNode(turn.compactionBefore);
       // importer-owned notes carry provenance too, so "node without
       // importSource" strictly means "the user made this by hand"
-      note.data.importSource = { runner: 'claude-code', sessionId, itemIds: [], ...origin };
+      note.data.importSource = { runner, sessionId, itemIds: [], ...origin };
       nodes.push(note);
       noteToWire = note;
     }
     const node = makeNode(turn.question, turn.response, prev === null);
-    node.data.importSource = { runner: 'claude-code', sessionId, itemIds: turn.itemIds, ...origin };
+    node.data.importSource = { runner, sessionId, itemIds: turn.itemIds, ...origin };
     node.data.source = { question: node.data.question, response: node.data.response };
     seedPlaque(node);
     seatTurnWork(node, turn);
     nodes.push(node);
-    attachSubagentBranches(node, turn, nodes, edges, 'claude-code', sessionId, cwd);
+    attachSubagentBranches(node, turn, nodes, edges, runner, sessionId, cwd);
     // the REAL parent first (Esc-rewind forks the session tree; the
     // wire must fork with it — a line to the abandoned turn would put
     // dead context into the compiler). Fall back to file order when the
@@ -374,4 +390,21 @@ export function claudeCodeSessionAsBranch(
 /** The importable-conversation wrapper the existing import modal consumes. */
 export function claudeCodeSessionConversation(text: string): ImportableConversation | null {
   return collectFromText(text).toConversation();
+}
+
+/** Qoder: Claude Code's transcript shapes, answered only for a file that
+ *  opens with Qoder's `workspace-directories` event. */
+export function qoderSessionConversation(text: string): ImportableConversation | null {
+  return collectFromText(text, 'qoder').toConversation();
+}
+
+export function qoderSessionAsBranch(
+  text: string,
+  anchorNode: { id: string; x: number; y: number },
+): { nodes: ThoughtNode[]; edges: ThoughtEdge[]; turnCount: number } | null {
+  const c = collectFromText(text, 'qoder');
+  if (!c.recognized) return null;
+  const s = c.finish();
+  if (!s) return null;
+  return turnsToBranch(s.turns, s.sessionId, 'qoder', anchorNode, s.cwd);
 }

@@ -44,7 +44,7 @@ export interface SubagentRun {
 
 /** A subagent's transcript on disk, offered to its parent conversation before the parent builds. */
 export interface SubagentSession {
-  runner: 'claude-code' | 'codex';
+  runner: 'claude-code' | 'codex' | 'qoder' | 'trae';
   sessionId: string;
   firstQuestion: string;
   turns: RunnerTurn[];

@@ -150,7 +150,9 @@ function cardFromHead(rootKey: string, rel: string, head: string, mtime: number,
   const first = lines.find((l) => l.type === 'user' || l.type === 'assistant') as { isSidechain?: boolean; agentId?: string; sessionId?: string } | undefined;
   if (first?.isSidechain && typeof first.agentId === 'string') {
     return {
-      runner: 'claude-code', rootKey, rel, sessionId: first.agentId, cwd: marker?.cwd ?? null,
+      // a subagent file carries no opening event, so content cannot tell a
+      // Qoder child from a Claude Code one — the store it lives in can
+      runner: rootKey === 'qoder-sessions' ? 'qoder' : 'claude-code', rootKey, rel, sessionId: first.agentId, cwd: marker?.cwd ?? null,
       title: firstUserLine(head) ?? `agent ${first.agentId.slice(0, 8)}`, mtime, size,
       subagent: true, ...(first.sessionId ? { parentSessionId: first.sessionId } : {}),
     };

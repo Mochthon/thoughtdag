@@ -37,23 +37,26 @@ export async function withSubagents(
   const subs: SubagentSession[] = [];
   try {
     const { shellSessionReader } = await import('./canonical');
-    if (conv.source === 'claude-code') {
+    if (conv.source === 'claude-code' || conv.source === 'qoder') {
+      // Qoder keeps Claude Code's layout here too
+      const runner = conv.source;
       // <project>/<sessionId>.jsonl → <project>/<sessionId>/subagents/agent-*.jsonl
       const prefix = `${rel.replace(/\.jsonl$/, '')}/subagents/`;
       const rels = (await window.desktopSessions.list(rootKey)).map((f) => f.rel).filter((r) => r.startsWith(prefix) && r.endsWith('.jsonl'));
       if (rels.length) {
         const { ClaudeSessionCollector } = await import('../adapters/claude-code-session');
         for (const r of rels) {
-          const sub = await collect(new ClaudeSessionCollector(), shellSessionReader(rootKey, r)).catch(() => null);
+          const sub = await collect(new ClaudeSessionCollector(runner), shellSessionReader(rootKey, r)).catch(() => null);
           if (sub) subs.push(sub);
         }
       }
-    } else if (conv.source === 'codex' && cards) {
-      const kids = cards.filter((c) => c.runner === 'codex' && c.subagent && c.parentSessionId === conv.sessionId);
+    } else if ((conv.source === 'codex' || conv.source === 'trae') && cards) {
+      const runner = conv.source;
+      const kids = cards.filter((c) => c.runner === runner && c.subagent && c.parentSessionId === conv.sessionId);
       if (kids.length) {
         const { CodexSessionCollector } = await import('../adapters/codex-session');
         for (const k of kids) {
-          const sub = await collect(new CodexSessionCollector(), shellSessionReader(k.rootKey, k.rel)).catch(() => null);
+          const sub = await collect(new CodexSessionCollector(runner), shellSessionReader(k.rootKey, k.rel)).catch(() => null);
           if (sub) subs.push(sub);
         }
       }

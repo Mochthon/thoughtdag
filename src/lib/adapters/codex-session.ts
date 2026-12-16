@@ -124,6 +124,15 @@ export class CodexSessionCollector {
   // (unknown before the first: a resumed rollout opens on a total that
   // includes runs recorded in earlier files)
   private reasoningSoFar = -1;
+  // stamped by session_meta: Trae's CLI writes provider `trae` and an
+  // originator `traex-*`; Codex writes provider `openai`
+  private provider: string | null = null;
+  private originator: string | null = null;
+
+  /** Trae's CLI writes the SAME rollout shapes as Codex, so one collector
+   *  reads both; `runner` names whose rollout this is. A 'trae' collector
+   *  answers only for a rollout its session_meta stamps as Trae's. */
+  constructor(private readonly runner: 'codex' | 'trae' = 'codex') {}
 
   feedLine(raw: string): void {
     const t = raw.trim();
@@ -155,6 +164,8 @@ export class CodexSessionCollector {
     if (line.type === 'session_meta' && p.id && !this.sessionId) {
       this.sessionId = p.id;
       this.cwd = p.cwd ?? '';
+      this.provider = (p as { model_provider?: string }).model_provider ?? null;
+      this.originator = (p as { originator?: string }).originator ?? null;
       this.day = (p as { timestamp?: string }).timestamp?.slice(0, 10) ?? '';
       this.parentThreadId = (p as { parent_thread_id?: string }).parent_thread_id ?? null;
       this.startedAt = (p as { timestamp?: string }).timestamp ?? line.timestamp ?? null;
@@ -257,19 +268,27 @@ export class CodexSessionCollector {
     // is the closest honest stand-in
     const dir = this.cwd.split('/').filter(Boolean).pop();
     const title = this.firstQuestion?.split('\n')[0].slice(0, 60)
-      || ['codex', dir, this.day].filter(Boolean).join(' · ');
+      || [this.runner, dir, this.day].filter(Boolean).join(' · ');
     return { sessionId: this.sessionId, title, turns: dropSelfCommandTurns(this.turns), subagent: !!this.parentThreadId, ...(this.cwd ? { cwd: this.cwd } : {}) };
   }
 
+  /** Whether this rollout is the collector's runner's own: always for
+   *  codex, for trae only when session_meta stamped it as Trae's. */
+  get recognized(): boolean {
+    return this.runner !== 'trae' || this.provider === 'trae' || (this.originator ?? '').startsWith('traex');
+  }
+
   toConversation(): ImportableConversation | null {
+    if (!this.recognized) return null;
     const s = this.finish();
     if (!s || s.turns.length === 0) return null;
+    const runner = this.runner;
     return {
       title: s.title,
       messageCount: s.turns.length,
-      source: 'codex',
+      source: runner,
       sessionId: s.sessionId,
-      build: () => buildGraphFromTurns(s.turns, s.sessionId, s.cwd),
+      build: () => buildGraphFromTurns(s.turns, s.sessionId, s.cwd, runner),
       adopt: (subs) => adoptSubagentSessions(s.turns, subs),
     };
   }
@@ -280,17 +299,17 @@ export class CodexSessionCollector {
     if (!s || s.turns.length === 0 || !s.subagent) return null;
     const first = s.turns[0];
     const at = first.at ?? this.startedAt ?? undefined;
-    return { runner: 'codex', sessionId: s.sessionId, firstQuestion: this.firstQuestion ?? first.question, turns: s.turns, ...(s.cwd ? { cwd: s.cwd } : {}), ...(at ? { at } : {}) };
+    return { runner: this.runner, sessionId: s.sessionId, firstQuestion: this.firstQuestion ?? first.question, turns: s.turns, ...(s.cwd ? { cwd: s.cwd } : {}), ...(at ? { at } : {}) };
   }
 }
 
-function collectFromText(text: string): CodexSessionCollector {
-  const c = new CodexSessionCollector();
+function collectFromText(text: string, runner: 'codex' | 'trae' = 'codex'): CodexSessionCollector {
+  const c = new CodexSessionCollector(runner);
   for (const raw of text.split('\n')) c.feedLine(raw);
   return c;
 }
 
-export function buildGraphFromTurns(turns: CodexTurn[], sessionId: string, cwd?: string): { nodes: ThoughtNode[]; edges: ThoughtEdge[] } {
+export function buildGraphFromTurns(turns: CodexTurn[], sessionId: string, cwd?: string, runner: 'codex' | 'trae' = 'codex'): { nodes: ThoughtNode[]; edges: ThoughtEdge[] } {
   const origin = cwd ? { cwd } : {};
   // faithful projection: EVERY turn imports — no tail cap (see the Claude
   // Code adapter for the rationale; the rule is runner-agnostic).
@@ -304,20 +323,20 @@ export function buildGraphFromTurns(turns: CodexTurn[], sessionId: string, cwd?:
     if (turn.compactionBefore) {
       const note = makeNode(turn.compactionBefore, '', false);
       note.data.stepKind = 'note';
-      note.data.importSource = { runner: 'codex', sessionId, itemIds: [], ...origin };
+      note.data.importSource = { runner, sessionId, itemIds: [], ...origin };
       markImporterNote(note);
       nodes.push(note);
       noteToWire = note;
     }
     const node = makeNode(turn.question || '(tool-only turn)', turn.response, prev === null);
-    node.data.importSource = { runner: 'codex', sessionId, itemIds: turn.itemIds, ...origin };
+    node.data.importSource = { runner, sessionId, itemIds: turn.itemIds, ...origin };
     node.data.source = { question: node.data.question, response: node.data.response };
     seatTurnWork(node, turn);
     seedPlaque(node);
     nodes.push(node);
     if (prev) edges.push({ id: generateId(), source: prev.id, target: node.id, type: 'smoothstep' } as ThoughtEdge);
     if (noteToWire) edges.push({ id: generateId(), source: noteToWire.id, target: node.id, type: 'smoothstep' } as ThoughtEdge);
-    attachSubagentBranches(node, turn, nodes, edges, 'codex', sessionId, cwd);
+    attachSubagentBranches(node, turn, nodes, edges, runner, sessionId, cwd);
     prev = node;
   }
 
@@ -338,4 +357,21 @@ export function codexSessionAsBranch(
 /** The importable-conversation wrapper the import modal consumes. */
 export function codexSessionConversation(text: string): ImportableConversation | null {
   return collectFromText(text).toConversation();
+}
+
+/** Trae CLI: Codex's rollout shapes, answered only for a rollout whose
+ *  session_meta stamps it as Trae's. */
+export function traeSessionConversation(text: string): ImportableConversation | null {
+  return collectFromText(text, 'trae').toConversation();
+}
+
+export function traeSessionAsBranch(
+  text: string,
+  anchorNode: { id: string; x: number; y: number },
+): { nodes: ThoughtNode[]; edges: ThoughtEdge[]; turnCount: number } | null {
+  const c = collectFromText(text, 'trae');
+  if (!c.recognized) return null;
+  const s = c.finish();
+  if (!s) return null;
+  return turnsToBranch(s.turns, s.sessionId, 'trae', anchorNode, s.cwd);
 }
