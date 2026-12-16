@@ -37,7 +37,12 @@ const findClaude = () => findBin(CLAUDE_PROFILE);
  *  CLI has no such flag. Read once per launch. */
 const effortsCache = new Map(); // binary → its levels
 function effortsOf(bin, profile) {
-  if (!effortsCache.has(bin)) effortsCache.set(bin, new Promise((resolve) => {
+  if (!effortsCache.has(bin)) effortsCache.set(bin, (profile.readEfforts ?? effortsFromHelp)(bin, profile));
+  return effortsCache.get(bin);
+}
+/** The levels listed beside the profile's effort flag in `--help`, in parentheses. */
+function effortsFromHelp(bin, profile) {
+  return new Promise((resolve) => {
     execAgentFile(bin, ['--help'], { env: envWith(profile.extraHomes), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
       const help = String(stdout || '');
       const at = help.indexOf(profile.effortFlag);
@@ -46,8 +51,7 @@ function effortsOf(bin, profile) {
       const m = help.slice(at, next > 0 ? next : undefined).match(/\(([a-z0-9_, \n-]+)\)/i);
       resolve(m ? m[1].split(',').map((s) => s.trim()).filter(Boolean) : []);
     });
-  }));
-  return effortsCache.get(bin);
+  });
 }
 
 const MODELS = [
@@ -110,6 +114,48 @@ async function permissionModeFor(cwd, modes) {
   return modes.ask;
 }
 
+/** One command-line argument is capped by the OS (MAX_ARG_STRLEN, 128 KiB
+ *  on Linux; Windows caps the whole command line near 32 K characters), so
+ *  a prompt past this travels in a file instead. */
+const PROMPT_ARG_MAX = process.platform === 'win32' ? 16 * 1024 : 96 * 1024;
+
+/** The arguments that carry a turn's prompt for a CLI that reads it from
+ *  the command line because its stdin is the approval channel: images as
+ *  attachment files, then the prompt as the last argument after `--`, so a
+ *  prompt that starts with '-' is never read as a flag. A prompt too long
+ *  for one argument is written to a file the argument asks the agent to
+ *  read. The files sit under <cwd>/.thoughtdag/turns/<runId>/ (the fs
+ *  snapshot skips .thoughtdag) and are removed when the turn ends. */
+async function argvPrompt(profile, cwd, runId, req, scratch) {
+  const dir = path.join(cwd, '.thoughtdag', 'turns', runId);
+  const out = [];
+  const images = (Array.isArray(req.images) ? req.images : []).filter((img) => img && typeof img.data === 'string');
+  let prompt = String(req.prompt ?? '');
+  const long = Buffer.byteLength(prompt, 'utf8') > PROMPT_ARG_MAX;
+  if (images.length || long) { await fsp.mkdir(dir, { recursive: true }); scratch.push(dir); }
+  for (const [i, img] of images.entries()) {
+    const ext = (String(img.mimeType || '').split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+    const file = path.join(dir, `image-${i + 1}.${ext}`);
+    await fsp.writeFile(file, Buffer.from(img.data, 'base64'));
+    out.push(profile.attachFlag, file);
+  }
+  if (long) {
+    const file = path.join(dir, 'prompt.md');
+    await fsp.writeFile(file, prompt);
+    prompt = `This request is too long for the command line, so it is in the file ${file}. Read that whole file first, then do what it asks.`;
+  }
+  out.push('--', prompt);
+  return out;
+}
+
+/** Remove what argvPrompt wrote for a turn, and the turns folder once empty. */
+async function clearScratch(scratch) {
+  for (const dir of scratch.splice(0)) {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rmdir(path.dirname(dir)).catch(() => {});
+  }
+}
+
 function createStreamJsonRuntime(profile, { log } = {}) {
   const say = log || (() => {});
   const runs = new Map();     // runId → state
@@ -128,7 +174,7 @@ function createStreamJsonRuntime(profile, { log } = {}) {
       const b = await bin();
       if (!b) return { installed: false, models: [], default: null, searched: await searched() };
       const [efforts, defaultEffort, catalog] = await Promise.all([effortsOf(b, profile), profile.configuredEffort(), profile.models()]);
-      return { installed: true, models: catalog.models.map((m) => ({ ...m, efforts, defaultEffort })), default: catalog.default };
+      return { installed: true, models: catalog.models.map((m) => ({ ...m, efforts, defaultEffort: m.defaultEffort ?? defaultEffort })), default: catalog.default };
     },
 
     async run(req, onEvent) {
@@ -149,6 +195,7 @@ function createStreamJsonRuntime(profile, { log } = {}) {
         let lastEvent = Date.now();
         const mark = (event) => { lastEvent = Date.now(); if (event.type === 'question') state.waiting = true; if (event.type === 'question_answered') state.waiting = false; emit(event); };
         let watchdog = null;
+        const scratch = []; // files written for this turn's command line, removed when it ends
         const before = await snapshotDir(cwd).catch(() => null);
         try {
           const mode = await permissionModeFor(cwd, profile.modes);
@@ -159,6 +206,9 @@ function createStreamJsonRuntime(profile, { log } = {}) {
           // only a level the CLI itself lists; anything else means its default
           if (req.effort && (await effortsOf(b, profile)).includes(req.effort)) args.push(profile.effortFlag, req.effort);
           if (resumeId) { args.push('--resume', resumeId); if (req.forkEntryId) args.push('--resume-session-at', String(req.forkEntryId), '--fork-session'); }
+          // a CLI that takes its prompt on the command line keeps stdin for
+          // the approval channel: the prompt goes last, images as attachments
+          if (profile.promptVia === 'argv') args.push(...await argvPrompt(profile, cwd, runId, req, scratch));
           const proc = spawnAgent(b, args, { cwd, env: envWith(profile.extraHomes), stdio: ['pipe', 'pipe', 'pipe'] });
           state.proc = proc;
           let buf = '';
@@ -289,14 +339,17 @@ function createStreamJsonRuntime(profile, { log } = {}) {
           };
 
           // the prompt goes in as one user message; stdin stays open for answers
-          const content = [{ type: 'text', text: String(req.prompt ?? '') }];
-          for (const img of Array.isArray(req.images) ? req.images : []) if (img && typeof img.data === 'string') content.push({ type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.data } });
-          write(proc, { type: 'user', message: { role: 'user', content } });
+          if (profile.promptVia !== 'argv') {
+            const content = [{ type: 'text', text: String(req.prompt ?? '') }];
+            for (const img of Array.isArray(req.images) ? req.images : []) if (img && typeof img.data === 'string') content.push({ type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.data } });
+            write(proc, { type: 'user', message: { role: 'user', content } });
+          }
 
           const how = await finished;
           // let the CLI finish writing its transcript: it exits on its own
           // after the result; a kill is only the fallback
           await new Promise((resolve) => { if (proc.exitCode !== null || proc.signalCode) return resolve(); const t = setTimeout(() => { try { proc.kill(); } catch { /* gone */ } resolve(); }, 8000); proc.once('exit', () => { clearTimeout(t); resolve(); }); });
+          await clearScratch(scratch);
           if (state.sessionId) {
             const file = await sessionFileFor(profile.projectsDir, cwd, state.sessionId);
             const ran = await turnEffortOf(file);
@@ -312,6 +365,7 @@ function createStreamJsonRuntime(profile, { log } = {}) {
           mark({ type: 'run_end', text: state.final ?? state.text, how: 'error' });
         } finally {
           if (watchdog) clearInterval(watchdog);
+          void clearScratch(scratch);
           runs.delete(runId);
         }
       })();

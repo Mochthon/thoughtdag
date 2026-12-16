@@ -213,7 +213,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                 // runtimes the host looked for and did not find: named, with where it looked, and a way to ask again
                 const missing = LIVE_RUNTIMES.filter((rt) => data?.runtimes?.[rt] && !data.runtimes[rt]!.installed && !groups.has(AGENT_RUNTIMES[rt].label));
                 const missingRows = missing.map((rt) => {
-                  const st = data!.runtimes![rt]!; const def = AGENT_RUNTIMES[rt]; const bin = def.prefix.replace(/\/$/, '');
+                  const st = data!.runtimes![rt]!; const def = AGENT_RUNTIMES[rt]; const bin = def.bin ?? def.prefix.replace(/\/$/, '');
                   const hint = fmt(t('model.runtimeMissingHint'), { bin, dirs: (st.searched ?? []).join('\n') || '—' });
                   return (
                     <div key={`missing-${rt}`} className="px-3 py-1.5 text-xs flex items-center gap-2 text-ink-faint" title={st.error ? `${hint}\n${st.error}` : hint} data-runtime-missing={rt}>

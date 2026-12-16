@@ -24,12 +24,12 @@ import { useUiStore } from '../ui-store';
 import { useStore } from '../../store';
 
 /** The runtimes the shell can run, keyed by the prefix of their picker ids. */
-export const AGENT_RUNTIMES: Record<AgentRuntime, { prefix: string; label: string; rootKey: string }> = {
+export const AGENT_RUNTIMES: Record<AgentRuntime, { prefix: string; label: string; rootKey: string; /** the binary, when it is not named by the prefix */ bin?: string }> = {
   pi: { prefix: 'pi/', label: 'Pi', rootKey: 'pi-sessions' },
   codex: { prefix: 'codex/', label: 'Codex', rootKey: 'codex-sessions' },
   'claude-code': { prefix: 'claude/', label: 'Claude Code', rootKey: 'claude-projects' },
-  qoder: { prefix: 'qoder/', label: 'Qoder', rootKey: 'qoder-sessions' },
-  trae: { prefix: 'trae/', label: 'Trae', rootKey: 'trae-sessions' },
+  qoder: { prefix: 'qoder/', label: 'Qoder CN', rootKey: 'qoder-sessions', bin: 'qoderclicn' },
+  trae: { prefix: 'trae/', label: 'Trae', rootKey: 'trae-sessions', bin: 'traecli' },
 };
 /** The runtimes the shell implements today. */
 export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code', 'qoder', 'trae'];

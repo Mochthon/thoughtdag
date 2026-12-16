@@ -16,13 +16,15 @@ import type { AgentPermissionMode } from '../../types';
 // that is picked. Questions the agent puts to the person are not affected:
 // they always reach the node.
 
-type Lane = 'claude-code' | 'codex' | 'pi' | 'harness';
+type Lane = 'claude-code' | 'codex' | 'pi' | 'qoder' | 'trae' | 'harness';
 
+// Qoder's CLI is Claude Code-shaped and takes the same three modes; Trae's
+// is a Codex fork whose auto reviewer is not assumed, so auto runs as ask
 const ASK_HINT: Record<Lane, TKey> = {
-  'claude-code': 'agent.permAskClaude', codex: 'agent.permAskCodex', pi: 'agent.permAskPi', harness: 'agent.permAskHarness',
+  'claude-code': 'agent.permAskClaude', codex: 'agent.permAskCodex', pi: 'agent.permAskPi', qoder: 'agent.permAskClaude', trae: 'agent.permAskCodex', harness: 'agent.permAskHarness',
 };
 const AUTO_HINT: Record<Lane, TKey> = {
-  'claude-code': 'agent.permAutoClaude', codex: 'agent.permAutoCodex', pi: 'agent.permAutoNone', harness: 'agent.permAutoHarness',
+  'claude-code': 'agent.permAutoClaude', codex: 'agent.permAutoCodex', pi: 'agent.permAutoNone', qoder: 'agent.permAutoClaude', trae: 'agent.permAutoNone', harness: 'agent.permAutoHarness',
 };
 const ICON = { ask: ShieldCheck, auto: ShieldEllipsis, allow: ShieldOff } as const;
 const LABEL: Record<AgentPermissionMode, TKey> = { ask: 'agent.permAsk', auto: 'agent.permAuto', allow: 'agent.permAllow' };
@@ -58,9 +60,9 @@ export default function AgentPermissionChip() {
 
   if (!visible || !activeId) return null;
   const mode: AgentPermissionMode = guard?.mode ?? 'ask';
-  const autoOff = lane === 'pi' || (lane === 'harness' && hostAuto === false);
+  const autoOff = lane === 'pi' || lane === 'trae' || (lane === 'harness' && hostAuto === false);
   // a saved 'auto' on an agent without a review of its own runs as 'ask'
-  const shown: AgentPermissionMode = mode === 'auto' && lane === 'pi' ? 'ask' : mode;
+  const shown: AgentPermissionMode = mode === 'auto' && (lane === 'pi' || lane === 'trae') ? 'ask' : mode;
   const Icon = ICON[shown];
   const choose = async (m: AgentPermissionMode) => { await setGuardMode(m); setOpen(false); };
   const allowed = guard?.allow ?? [];
