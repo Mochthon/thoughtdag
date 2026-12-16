@@ -132,7 +132,8 @@ export class CodexSessionCollector {
   /** Trae's CLI writes the SAME rollout shapes as Codex, so one collector
    *  reads both; `runner` names whose rollout this is. A 'trae' collector
    *  answers only for a rollout its session_meta stamps as Trae's. */
-  constructor(private readonly runner: 'codex' | 'trae' = 'codex') {}
+  private readonly runner: 'codex' | 'trae';
+  constructor(runner: 'codex' | 'trae' = 'codex') { this.runner = runner; }
 
   feedLine(raw: string): void {
     const t = raw.trim();

@@ -140,7 +140,8 @@ export class ClaudeSessionCollector {
    *  reads both; `runner` names whose transcript this is. A 'qoder'
    *  collector answers only once Qoder's opening event went by, so it
    *  never claims a Claude Code file. */
-  constructor(private readonly runner: 'claude-code' | 'qoder' = 'claude-code') {}
+  private readonly runner: 'claude-code' | 'qoder';
+  constructor(runner: 'claude-code' | 'qoder' = 'claude-code') { this.runner = runner; }
 
   feedLine(raw: string): void {
     const t = raw.trim();
