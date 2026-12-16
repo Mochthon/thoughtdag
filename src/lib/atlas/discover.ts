@@ -12,7 +12,7 @@
 //   - read-only by contract, inherited from the shell primitives.
 
 export interface SessionCard {
-  runner: 'claude-code' | 'codex' | 'dsh' | 'pi';
+  runner: 'claude-code' | 'codex' | 'dsh' | 'pi' | 'qoder' | 'trae';
   rootKey: string;
   rel: string;
   sessionId: string;
@@ -98,6 +98,20 @@ function cardFromHead(rootKey: string, rel: string, head: string, mtime: number,
     const title = titleLine?.data?.title ?? firstUser ?? `session ${id.replace(/^session-/, '').slice(0, 8)}`;
     return { runner: 'dsh', rootKey, rel, sessionId: id, cwd: dshOpen.cwd ?? null, title, mtime, size };
   }
+  // trae: the CLI writes codex-SHAPED rollouts (session_meta first, same
+  // payload), so shape alone cannot tell them apart — `model_provider` and
+  // `originator` do: trae stamps provider `trae` / originator `traex-acp`,
+  // codex stamps `openai` / its own originator. Checked before the codex
+  // branch so a Trae session resumes with `trae resume`, not `codex resume`.
+  const metaAny = lines.find((l) => l.type === 'session_meta') as { payload?: { id?: string; cwd?: string; parent_thread_id?: string; model_provider?: string; originator?: string } } | undefined;
+  if (metaAny?.payload?.id && (metaAny.payload.model_provider === 'trae' || String(metaAny.payload.originator ?? '').startsWith('traex'))) {
+    const tid = metaAny.payload.id;
+    return {
+      runner: 'trae', rootKey, rel, sessionId: tid, cwd: metaAny.payload.cwd ?? null,
+      title: firstUserLine(head) ?? `session ${tid.slice(0, 8)}`, mtime, size,
+      ...(metaAny.payload.parent_thread_id ? { subagent: true, parentSessionId: metaAny.payload.parent_thread_id } : {}),
+    };
+  }
   const meta = lines.find((l) => l.type === 'session_meta') as { payload?: { id?: string; cwd?: string; parent_thread_id?: string } } | undefined;
   if (meta?.payload?.id) {
     const id = meta.payload.id;
@@ -108,6 +122,28 @@ function cardFromHead(rootKey: string, rel: string, head: string, mtime: number,
       ...(meta.payload.parent_thread_id ? { parentSessionId: meta.payload.parent_thread_id } : {}),
     };
   }
+  // qoder: a Claude Code-SHAPED transcript — same event lines, same field
+  // names — marked by its opening `workspace-directories` event, a type
+  // claude-code never writes. This MUST be checked BEFORE the claude-code
+  // branch: the shapes are otherwise identical, and a file filed as
+  // claude-code would offer `claude --resume` for a Qoder session.
+  const qoderOpen = lines.find((l) => l.type === 'workspace-directories' && typeof l.sessionId === 'string') as { sessionId?: string; directories?: string[] } | undefined;
+  if (qoderOpen?.sessionId) {
+    const qid = qoderOpen.sessionId;
+    const qFirst = lines.find((l) => l.type === 'user' || l.type === 'assistant') as { isSidechain?: boolean; agentId?: string; sessionId?: string; cwd?: string } | undefined;
+    const qCwd = qFirst?.cwd ?? qoderOpen.directories?.[0] ?? null;
+    if (qFirst?.isSidechain && typeof qFirst.agentId === 'string') {
+      return {
+        runner: 'qoder', rootKey, rel, sessionId: qFirst.agentId, cwd: qCwd,
+        title: firstUserLine(head) ?? `agent ${qFirst.agentId.slice(0, 8)}`, mtime, size,
+        subagent: true, ...(qFirst.sessionId ? { parentSessionId: qFirst.sessionId } : {}),
+      };
+    }
+    const qSummary = (lines.find((l) => l.type === 'summary' && typeof l.summary === 'string') as { summary?: string } | undefined)?.summary;
+    const qTitle = qSummary ?? firstUserLine(head) ?? `session ${qid.slice(0, 8)}`;
+    return { runner: 'qoder', rootKey, rel, sessionId: qid, cwd: qCwd, title: qTitle, mtime, size };
+  }
+
   // claude-code: every event line carries top-level sessionId + cwd; a
   // leading summary line (continued sessions) makes the best title.
   const marker = lines.find((l) => typeof l.sessionId === 'string' && (l.type === 'user' || l.type === 'assistant' || typeof l.cwd === 'string')) as { sessionId?: string; cwd?: string } | undefined;

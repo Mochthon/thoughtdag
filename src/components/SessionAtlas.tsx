@@ -40,13 +40,13 @@ function SourcesDialog({ roots, counts, onChanged, onClose }: {
 }) {
   const t = useT();
   const off = disabledRoots();
-  const builtinLabel: Record<string, string> = { 'claude-projects': 'Claude Code', 'codex-sessions': 'Codex', 'dsh-sessions': 'DeepSeek Harness', 'pi-sessions': 'Pi' };
+  const builtinLabel: Record<string, string> = { 'claude-projects': 'Claude Code', 'codex-sessions': 'Codex', 'dsh-sessions': 'DeepSeek Harness', 'pi-sessions': 'Pi', 'qoder-sessions': 'Qoder', 'trae-sessions': 'Trae' };
   // one-command handoff: install /thoughtdag ($thoughtdag) into the
   // agent's own commands directory, content-compare driving the state
   const [cmds, setCmds] = useState<Record<string, { state: string; dest: string; invoke: string }> | null>(null);
   const refreshCmds = () => { void window.desktopSessions?.commandsStatus?.().then(setCmds).catch(() => {}); };
   useEffect(refreshCmds, []);
-  const runnerLabel: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi' };
+  const runnerLabel: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi', qoder: 'Qoder', trae: 'Trae' };
   const row = (root: SessionRoot) => (
     <div key={root.key} className="flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-b-0" data-atlas-source={root.key}>
       <input

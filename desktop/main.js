@@ -201,6 +201,15 @@ const BUILTIN_ROOTS = process.env.TD_SESSION_ROOTS
     'dsh-sessions': path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'sessions'),
     // Pi: one JSONL per session under ~/.pi/agent/sessions/<encoded cwd>/
     'pi-sessions': path.join(os.homedir(), '.pi', 'agent', 'sessions'),
+    // Qoder: a Claude Code-SHAPED transcript per session under
+    // ~/.qoder-cn/projects/<slug>/<sessionId>.jsonl (CN build). Its shape
+    // alone would be claimed by claude-code; discover.ts separates them by
+    // the `workspace-directories` opening event.
+    'qoder-sessions': path.join(os.homedir(), '.qoder-cn', 'projects'),
+    // Trae: the CLI writes codex-shaped rollouts under
+    // ~/.trae/cli/sessions/YYYY/MM/DD/. The IDE keeps its history elsewhere;
+    // this root is the CLI's transcript store.
+    'trae-sessions': path.join(os.homedir(), '.trae', 'cli', 'sessions'),
   };
 // Custom roots join the whitelist ONLY through the native directory picker
 // (sessions:add-root) — the page can never name a path in a string. They
@@ -623,6 +632,11 @@ function setupSessionAtlas() {
     'claude-code': (id) => `claude --resume ${shq(id)}`,
     codex: (id) => `codex resume ${shq(id)}`,
     pi: (id) => `pi --session ${shq(id)}`,
+    // Qoder takes the id as --resume's optional value; Trae takes it as the
+    // `resume` subcommand's argument. Both are the vendor's own flag, verified
+    // against their --help.
+    qoder: (id) => `qoder --resume ${shq(id)}`,
+    trae: (id) => `trae resume ${shq(id)}`,
   };
   // mode is the user's explicit per-click choice ('app' | 'terminal') —
   // no stored preference decides between the two roads.
