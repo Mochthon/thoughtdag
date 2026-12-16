@@ -28,9 +28,11 @@ export const AGENT_RUNTIMES: Record<AgentRuntime, { prefix: string; label: strin
   pi: { prefix: 'pi/', label: 'Pi', rootKey: 'pi-sessions' },
   codex: { prefix: 'codex/', label: 'Codex', rootKey: 'codex-sessions' },
   'claude-code': { prefix: 'claude/', label: 'Claude Code', rootKey: 'claude-projects' },
+  qoder: { prefix: 'qoder/', label: 'Qoder', rootKey: 'qoder-sessions' },
+  trae: { prefix: 'trae/', label: 'Trae', rootKey: 'trae-sessions' },
 };
 /** The runtimes the shell implements today. */
-export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code'];
+export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code', 'qoder', 'trae'];
 
 
 /** The provider key the picker groups every agent-run model under. */
@@ -201,10 +203,10 @@ export async function agentOutbound(model: string | undefined, nodeId?: string):
     }
     // an earlier turn: Claude Code resumes at any entry of its transcript,
     // and a turn's last item is its last entry (a delegated run's items are
-    // tool call ids, not entries)
+    // tool call ids, not entries); Qoder's CLI takes the same flags
     const source = parent?.data.importSource;
     const last = source?.itemIds?.at(-1);
-    if (runtime !== 'claude-code' || source?.runner !== runtime || source.subagent || !source.sessionId || !last) return { cwd: choice.cwd };
+    if ((runtime !== 'claude-code' && runtime !== 'qoder') || source?.runner !== runtime || source.subagent || !source.sessionId || !last) return { cwd: choice.cwd };
     const sessionPath = await agentSessionFile(runtime, source.sessionId, parent);
     return sessionPath ? { cwd: sessionCwd ?? choice.cwd, sessionPath, forkEntryId: last, continue: true } : { cwd: choice.cwd };
   } catch {

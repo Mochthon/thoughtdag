@@ -632,11 +632,11 @@ function setupSessionAtlas() {
     'claude-code': (id) => `claude --resume ${shq(id)}`,
     codex: (id) => `codex resume ${shq(id)}`,
     pi: (id) => `pi --session ${shq(id)}`,
-    // Qoder takes the id as --resume's optional value; Trae takes it as the
-    // `resume` subcommand's argument. Both are the vendor's own flag, verified
-    // against their --help.
-    qoder: (id) => `qoder --resume ${shq(id)}`,
-    trae: (id) => `trae resume ${shq(id)}`,
+    // the binaries that wrote these stores: Qoder CN's CLI is `qoderclicn`
+    // (`qoder` is the international build, whose sessions live elsewhere);
+    // Trae's CLI is `traecli` (no `trae` on PATH). Flags per their --help.
+    qoder: (id) => `qoderclicn --resume ${shq(id)}`,
+    trae: (id) => `traecli resume ${shq(id)}`,
   };
   // mode is the user's explicit per-click choice ('app' | 'terminal') —
   // no stored preference decides between the two roads.
@@ -822,6 +822,8 @@ const RUNTIME_FACTORIES = {
   pi: () => require(path.join(RUNTIME_DIR, 'agents', 'pi.cjs')).createPiRuntime({ log: (line) => console.log(line) }),
   codex: () => require(path.join(RUNTIME_DIR, 'agents', 'codex.cjs')).createCodexRuntime({ log: (line) => console.log(line) }),
   'claude-code': () => require(path.join(RUNTIME_DIR, 'agents', 'claude.cjs')).createClaudeRuntime({ log: (line) => console.log(line) }),
+  qoder: () => require(path.join(RUNTIME_DIR, 'agents', 'qoder.cjs')).createQoderRuntime({ log: (line) => console.log(line) }),
+  trae: () => require(path.join(RUNTIME_DIR, 'agents', 'trae.cjs')).createTraeRuntime({ log: (line) => console.log(line) }),
 };
 const runtimes = new Map();
 function agentsRuntime(name = 'pi') {

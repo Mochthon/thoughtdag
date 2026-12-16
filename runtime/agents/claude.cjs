@@ -18,12 +18,14 @@ const { snapshotDir, diffSnapshots } = require('./fs-diff.cjs');
 
 const fsp = fs.promises;
 const { locate, childEnv: envWith, spawnAgent, execAgentFile } = require('./where.cjs');
-const EXTRA_HOMES = [path.join(os.homedir(), '.claude', 'local')];   // the CLI's own install location, on top of the usual ones
 
-/** The claude binary and the directories walked to find it (see where.cjs). */
-let located = null;
-const findClaude = () => (located ??= locate('claude', EXTRA_HOMES));
-const childEnv = () => envWith(EXTRA_HOMES);
+// Which CLI a runtime drives (binary, install homes, flag spellings,
+// permission-mode words, session store) lives in a profile: CLAUDE_PROFILE
+// below, Qoder's in qoder.cjs. The stream-json loop is shared.
+const lookups = new Map(); // profile → its pending lookup
+/** A profile's binary and the directories walked to find it (see where.cjs). */
+const findBin = (profile) => { if (!lookups.has(profile)) lookups.set(profile, locate(profile.bin, profile.extraHomes)); return lookups.get(profile); };
+const findClaude = () => findBin(CLAUDE_PROFILE);
 
 /** Claude Code has no model list; its aliases resolve to the newest model
  *  of each family inside the CLI, so they never go stale. The CLI's own
@@ -33,19 +35,19 @@ const childEnv = () => envWith(EXTRA_HOMES);
  *  `--help` (the `--effort <level>` entry lists them in parentheses) — so a
  *  CLI that adds a level shows it without a change here. Empty when the
  *  CLI has no such flag. Read once per launch. */
-let effortsPromise = null;
-function effortsOf(bin) {
-  if (!effortsPromise) effortsPromise = new Promise((resolve) => {
-    execAgentFile(bin, ['--help'], { env: childEnv(), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
+const effortsCache = new Map(); // binary → its levels
+function effortsOf(bin, profile) {
+  if (!effortsCache.has(bin)) effortsCache.set(bin, new Promise((resolve) => {
+    execAgentFile(bin, ['--help'], { env: envWith(profile.extraHomes), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
       const help = String(stdout || '');
-      const at = help.indexOf('--effort');
+      const at = help.indexOf(profile.effortFlag);
       if (at < 0) return resolve([]);
       const next = help.indexOf('\n  --', at + 1);
       const m = help.slice(at, next > 0 ? next : undefined).match(/\(([a-z0-9_, \n-]+)\)/i);
       resolve(m ? m[1].split(',').map((s) => s.trim()).filter(Boolean) : []);
     });
-  });
-  return effortsPromise;
+  }));
+  return effortsCache.get(bin);
 }
 
 const MODELS = [
@@ -78,15 +80,14 @@ async function configuredEffort() {
  *  '/' and '.' turned into '-', but a long path is cut and given a short
  *  suffix by Claude Code itself — so the file is found by its id across the
  *  project directories when the computed name is not there. */
-const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
-async function sessionFileFor(cwd, sessionId) {
-  const guess = path.join(PROJECTS_DIR, cwd.replace(/[/.]/g, '-'), `${sessionId}.jsonl`);
+async function sessionFileFor(projectsDir, cwd, sessionId) {
+  const guess = path.join(projectsDir, cwd.replace(/[/.]/g, '-'), `${sessionId}.jsonl`);
   if (await fsp.access(guess).then(() => true, () => false)) return guess;
   try {
-    const dirs = await fsp.readdir(PROJECTS_DIR, { withFileTypes: true });
+    const dirs = await fsp.readdir(projectsDir, { withFileTypes: true });
     for (const d of dirs) {
       if (!d.isDirectory()) continue;
-      const candidate = path.join(PROJECTS_DIR, d.name, `${sessionId}.jsonl`);
+      const candidate = path.join(projectsDir, d.name, `${sessionId}.jsonl`);
       if (await fsp.access(candidate).then(() => true, () => false)) return candidate;
     }
   } catch { /* no projects yet */ }
@@ -100,25 +101,25 @@ const sessionIdOf = (sessionPath) => { const all = String(sessionPath ?? '').mat
  *  mode: ask → the CLI's default (it asks before edits and commands), auto →
  *  its classifier decides and asks only what it holds risky, allow → nothing
  *  asked. Questions the model puts to the person reach the canvas in all three. */
-async function permissionModeFor(cwd) {
+async function permissionModeFor(cwd, modes) {
   try {
     const raw = JSON.parse(await fsp.readFile(path.join(cwd, '.thoughtdag', 'guard.json'), 'utf8'));
-    if (raw?.mode === 'allow') return 'bypassPermissions';
-    if (raw?.mode === 'auto') return 'auto';
+    if (raw?.mode === 'allow') return modes.allow;
+    if (raw?.mode === 'auto') return modes.auto;
   } catch { /* default */ }
-  return 'default';
+  return modes.ask;
 }
 
-function createClaudeRuntime({ log } = {}) {
+function createStreamJsonRuntime(profile, { log } = {}) {
   const say = log || (() => {});
   const runs = new Map();     // runId → state
   let binPromise = null;
   const bin = () => {
-    if (!binPromise) binPromise = findClaude().then((r) => { if (!r.path) { located = null; binPromise = null; } return r.path; });
+    if (!binPromise) binPromise = findBin(profile).then((r) => { if (!r.path) { lookups.delete(profile); binPromise = null; } return r.path; });
     return binPromise;
   };
   /** Where the lookup walked, for the picker's "not found" note. */
-  const searched = async () => (await findClaude()).searched;
+  const searched = async () => (await findBin(profile)).searched;
 
   return {
     available: () => bin(),
@@ -126,8 +127,8 @@ function createClaudeRuntime({ log } = {}) {
     async models() {
       const b = await bin();
       if (!b) return { installed: false, models: [], default: null, searched: await searched() };
-      const [efforts, defaultEffort] = await Promise.all([effortsOf(b), configuredEffort()]);
-      return { installed: true, models: MODELS.map((m) => ({ ...m, efforts, defaultEffort })), default: 'claude/claude-code/opus' };
+      const [efforts, defaultEffort, catalog] = await Promise.all([effortsOf(b, profile), profile.configuredEffort(), profile.models()]);
+      return { installed: true, models: catalog.models.map((m) => ({ ...m, efforts, defaultEffort })), default: catalog.default };
     },
 
     async run(req, onEvent) {
@@ -135,12 +136,12 @@ function createClaudeRuntime({ log } = {}) {
       if (!cwd || !path.isAbsolute(cwd)) throw new Error('run needs an absolute cwd');
       await fsp.mkdir(cwd, { recursive: true });
       const b = await bin();
-      if (!b) throw new Error('claude is not installed (no `claude` on PATH or in the usual places)');
+      if (!b) throw new Error(`${profile.bin} is not installed (no \`${profile.bin}\` on PATH or in the usual places)`);
       const runId = randomUUID();
       const emit = (event) => { try { onEvent({ runId, event }); } catch { /* renderer gone */ } };
       const state = { runId, proc: null, asks: new Map(), text: '', final: null, sessionId: null, waiting: false, ended: false, aborted: false, lastErr: '',
         // what this conversation already allowed for good (see README: `rule`)
-        allowRules: new Set(Array.isArray(req.allowRules) ? req.allowRules.filter((s) => typeof s === 'string' && s.startsWith('claude:')) : []) };
+        allowRules: new Set(Array.isArray(req.allowRules) ? req.allowRules.filter((s) => typeof s === 'string' && s.startsWith(profile.rulePrefix)) : []) };
       runs.set(runId, state);
 
       void (async () => {
@@ -150,17 +151,15 @@ function createClaudeRuntime({ log } = {}) {
         let watchdog = null;
         const before = await snapshotDir(cwd).catch(() => null);
         try {
-          const mode = await permissionModeFor(cwd);
+          const mode = await permissionModeFor(cwd, profile.modes);
           const model = req.model && typeof req.model === 'object' && req.model.id && req.model.id !== 'default' ? req.model.id : null;
           const resumeId = req.sessionPath ? sessionIdOf(req.sessionPath) : null;
-          // the prompt channel stays open in every mode: with nothing to
-          // approve, AskUserQuestion still comes through it
-          const args = ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--include-partial-messages', '--permission-mode', mode, '--permission-prompt-tool', 'stdio'];
+          const args = [...profile.baseArgs, '--permission-mode', mode, ...profile.promptArgs];
           if (model) args.push('--model', model);
           // only a level the CLI itself lists; anything else means its default
-          if (req.effort && (await effortsOf(b)).includes(req.effort)) args.push('--effort', req.effort);
+          if (req.effort && (await effortsOf(b, profile)).includes(req.effort)) args.push(profile.effortFlag, req.effort);
           if (resumeId) { args.push('--resume', resumeId); if (req.forkEntryId) args.push('--resume-session-at', String(req.forkEntryId), '--fork-session'); }
-          const proc = spawnAgent(b, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+          const proc = spawnAgent(b, args, { cwd, env: envWith(profile.extraHomes), stdio: ['pipe', 'pipe', 'pipe'] });
           state.proc = proc;
           let buf = '';
           const finished = new Promise((resolve) => {
@@ -175,9 +174,9 @@ function createClaudeRuntime({ log } = {}) {
                 handle(m, done);
               }
             });
-            proc.stderr.on('data', (d) => { const s = d.toString().trim(); if (s) state.lastErr = s.split('\n').pop().slice(0, 300); say('[claude stderr] ' + s.slice(0, 400)); });
+            proc.stderr.on('data', (d) => { const s = d.toString().trim(); if (s) state.lastErr = s.split('\n').pop().slice(0, 300); say(`[${profile.bin} stderr] ` + s.slice(0, 400)); });
             proc.on('error', (e) => { mark({ type: 'run_error', message: 'spawn error: ' + e.message }); done('error'); });
-            proc.on('exit', (code, signal) => { if (!state.ended) { if (!state.aborted && code) mark({ type: 'run_error', message: `claude exited (${signal || code})${state.lastErr ? ': ' + state.lastErr : ''}` }); done(state.aborted ? 'aborted' : (code ? 'error' : 'end')); } });
+            proc.on('exit', (code, signal) => { if (!state.ended) { if (!state.aborted && code) mark({ type: 'run_error', message: `${profile.bin} exited (${signal || code})${state.lastErr ? ': ' + state.lastErr : ''}` }); done(state.aborted ? 'aborted' : (code ? 'error' : 'end')); } });
           });
           watchdog = setInterval(() => {
             if (state.waiting || Date.now() - lastEvent < IDLE) return;
@@ -186,13 +185,15 @@ function createClaudeRuntime({ log } = {}) {
           }, 15000);
 
           const handle = (m, done) => {
+            // every line names the session; the init line is only the first
+            if (!state.sessionId && typeof m.session_id === 'string') state.sessionId = m.session_id;
             switch (m.type) {
               case 'system':
                 if (m.subtype === 'init') {
                   state.sessionId = m.session_id;
                   // the file appears once the first lines are written; the
                   // completion re-emits the session with its real path
-                  mark({ type: 'session', sessionId: m.session_id, sessionFile: null, model: model ? { provider: 'claude-code', id: model, name: model } : null, cwd });
+                  mark({ type: 'session', sessionId: m.session_id, sessionFile: null, model: model ? { provider: profile.provider, id: model, name: model } : null, cwd });
                 } else if (m.subtype === 'permission_denied') {
                   mark({ type: 'tool_execution_end', toolCallId: m.tool_use_id ?? '', toolName: m.tool_name ?? 'tool', result: 'permission denied', isError: true });
                 }
@@ -259,7 +260,7 @@ function createClaudeRuntime({ log } = {}) {
                 // the CLI's own "don't ask again" suggestion names what a standing
                 // allowance covers; sent back scoped to the session, never to settings
                 const suggest = (Array.isArray(r.permission_suggestions) ? r.permission_suggestions : []).find((s) => s && s.type === 'addRules' && Array.isArray(s.rules) && s.rules.length);
-                const rule = suggest ? 'claude:' + JSON.stringify(suggest.rules.map((x) => ({ toolName: x.toolName, ...(x.ruleContent ? { ruleContent: x.ruleContent } : {}) }))) : null;
+                const rule = suggest ? profile.rulePrefix + JSON.stringify(suggest.rules.map((x) => ({ toolName: x.toolName, ...(x.ruleContent ? { ruleContent: x.ruleContent } : {}) }))) : null;
                 const allow = (forSession) => write(proc, { type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { behavior: 'allow', updatedInput: input, ...(forSession && suggest ? { updatedPermissions: [{ ...suggest, destination: 'session' }] } : {}) } } });
                 const title = `${r.tool_name ?? 'tool'} needs approval`;
                 if (rule && state.allowRules.has(rule)) {
@@ -297,9 +298,9 @@ function createClaudeRuntime({ log } = {}) {
           // after the result; a kill is only the fallback
           await new Promise((resolve) => { if (proc.exitCode !== null || proc.signalCode) return resolve(); const t = setTimeout(() => { try { proc.kill(); } catch { /* gone */ } resolve(); }, 8000); proc.once('exit', () => { clearTimeout(t); resolve(); }); });
           if (state.sessionId) {
-            const file = await sessionFileFor(cwd, state.sessionId);
+            const file = await sessionFileFor(profile.projectsDir, cwd, state.sessionId);
             const ran = await turnEffortOf(file);
-            mark({ type: 'session', effort: ran, sessionId: state.sessionId, sessionFile: file, model: { provider: 'claude-code', id: model ?? 'default', name: model ?? 'default', ...(state.resolvedModel ? { resolved: state.resolvedModel } : {}) }, cwd });
+            mark({ type: 'session', effort: ran, sessionId: state.sessionId, sessionFile: file, model: { provider: profile.provider, id: model ?? 'default', name: model ?? 'default', ...(state.resolvedModel ? { resolved: state.resolvedModel } : {}) }, cwd });
           }
           if (before) {
             const after = await snapshotDir(cwd).catch(() => null);
@@ -342,4 +343,22 @@ function createClaudeRuntime({ log } = {}) {
 
 function write(proc, obj) { try { proc.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; } }
 
-module.exports = { createClaudeRuntime, findClaude };
+const CLAUDE_PROFILE = {
+  provider: 'claude-code',
+  bin: 'claude',
+  extraHomes: [path.join(os.homedir(), '.claude', 'local')],   // the CLI's own install location, on top of the usual ones
+  projectsDir: path.join(os.homedir(), '.claude', 'projects'),
+  rulePrefix: 'claude:',
+  effortFlag: '--effort',
+  modes: { ask: 'default', auto: 'auto', allow: 'bypassPermissions' },
+  baseArgs: ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--include-partial-messages'],
+  // the prompt channel stays open in every mode: with nothing to
+  // approve, AskUserQuestion still comes through it
+  promptArgs: ['--permission-prompt-tool', 'stdio'],
+  models: async () => ({ models: MODELS, default: 'claude/claude-code/opus' }),
+  configuredEffort,
+};
+
+const createClaudeRuntime = (opts) => createStreamJsonRuntime(CLAUDE_PROFILE, opts);
+
+module.exports = { createClaudeRuntime, createStreamJsonRuntime, findClaude };

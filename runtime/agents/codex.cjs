@@ -18,22 +18,24 @@ const fsp = fs.promises;
 const RESPONSE_MS = 30 * 1000;
 const THREAD_QUERY_MS = 10 * 1000;
 const { locate, childEnv: envWith, spawnAgent } = require('./where.cjs');
-const EXTRA_HOMES = [path.join(os.homedir(), '.codex', 'bin')];
 
-/** The codex binary and the directories walked to find it (see where.cjs). */
-let located = null;
-const findCodex = () => (located ??= locate('codex', EXTRA_HOMES));
-const childEnv = () => envWith(EXTRA_HOMES);
+// Which app-server a runtime drives (binary, install homes, config home,
+// rule prefix) lives in a profile: CODEX_PROFILE below, Trae's in trae.cjs.
+// The JSON-RPC loop is shared.
+const lookups = new Map(); // profile → its pending lookup
+/** A profile's binary and the directories walked to find it (see where.cjs). */
+const findBin = (profile) => { if (!lookups.has(profile)) lookups.set(profile, locate(profile.bin, profile.extraHomes)); return lookups.get(profile); };
+const findCodex = () => findBin(CODEX_PROFILE);
 
 /** The guard file the canvas writes per working directory, as Codex policy:
  *  ask → the workspace sandbox, escalations asked of the person; auto → the
  *  same, with escalations decided by Codex's own reviewer (anything it turns
  *  down still comes to the person); allow → no sandbox, nothing asked. */
-async function policyFor(cwd) {
+async function policyFor(cwd, profile) {
   let mode = 'ask';
   try { mode = JSON.parse(await fsp.readFile(path.join(cwd, '.thoughtdag', 'guard.json'), 'utf8'))?.mode ?? 'ask'; } catch { /* default */ }
   if (mode === 'allow') return { approvalPolicy: 'never', sandbox: 'danger-full-access', approvalsReviewer: 'user' };
-  return { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user' };
+  return { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: mode === 'auto' && profile.autoReview ? 'auto_review' : 'user' };
 }
 
 // the thread id is in the rollout's file name; take the LAST UUID in the
@@ -43,7 +45,7 @@ const threadIdOf = (sessionPath) => {
   return all && all.length ? all[all.length - 1] : null;
 };
 
-function createCodexRuntime({ log } = {}) {
+function createAppServerRuntime(profile, { log } = {}) {
   const say = log || (() => {});
   let proc = null;            // the app-server child
   let ready = null;           // lookup through the initialize handshake
@@ -56,11 +58,11 @@ function createCodexRuntime({ log } = {}) {
   const serverAsks = new Map(); // question id → { rpcId, respond(answer) }
   let binPromise = null;
   const bin = () => {
-    if (!binPromise) binPromise = findCodex().then((r) => { if (!r.path) { located = null; binPromise = null; } return r.path; });
+    if (!binPromise) binPromise = findBin(profile).then((r) => { if (!r.path) { lookups.delete(profile); binPromise = null; } return r.path; });
     return binPromise;
   };
   /** Where the lookup walked, for the picker's "not found" note. */
-  const searched = async () => (await findCodex()).searched;
+  const searched = async () => (await findBin(profile)).searched;
 
   const write = (obj) => { try { proc.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; } };
   const send = (method, params, timeoutMs = RESPONSE_MS) => new Promise((resolve, reject) => {
@@ -110,8 +112,8 @@ function createCodexRuntime({ log } = {}) {
   async function startServer() {
     const b = await bin();
     if (stopped) throw new Error('codex runtime is shut down');
-    if (!b) throw new Error('codex is not installed (no `codex` on PATH or in the usual places)');
-    const child = spawnAgent(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    if (!b) throw new Error(`${profile.bin} is not installed (no \`${profile.bin}\` on PATH or in the usual places)`);
+    const child = spawnAgent(b, ['app-server'], { env: envWith(profile.extraHomes), stdio: ['pipe', 'pipe', 'pipe'] });
     proc = child;
     buf = '';
     child.stdout.on('data', (d) => {
@@ -125,11 +127,11 @@ function createCodexRuntime({ log } = {}) {
         dispatch(msg);
       }
     });
-    child.stderr.on('data', (d) => say('[codex stderr] ' + d.toString().trim().slice(0, 400)));
+    child.stderr.on('data', (d) => say(`[${profile.bin} stderr] ` + d.toString().trim().slice(0, 400)));
     const onFailure = (reason) => { if (proc === child) die(reason); };
     child.on('error', (e) => onFailure('spawn error: ' + e.message));
     child.stdin.on('error', (e) => { if (proc === child) stopServer('codex stdin closed: ' + e.message); });
-    child.on('exit', (code, signal) => onFailure(`codex exited (${signal || code})`));
+    child.on('exit', (code, signal) => onFailure(`${profile.bin} exited (${signal || code})`));
     await send('initialize', { clientInfo: { name: 'thoughtdag', title: 'ThoughtDAG', version: '0.5.0' }, capabilities: null });
     if (proc !== child || !write({ jsonrpc: '2.0', method: 'initialized', params: {} })) throw new Error('codex stdin closed');
   }
@@ -152,8 +154,8 @@ function createCodexRuntime({ log } = {}) {
   // default; the picker's 'default' must name what a turn will actually use
   async function configuredEffort() {
     try {
-      const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-      const m = (await fsp.readFile(path.join(home, 'config.toml'), 'utf8')).match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
+      const home = profile.home();
+      const m = (await fsp.readFile(path.join(home, profile.configFile), 'utf8')).match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
       return m ? m[1] : null;
     } catch { return null; }
   }
@@ -244,7 +246,7 @@ function createCodexRuntime({ log } = {}) {
     switch (msg.method) {
       case 'item/commandExecution/requestApproval': {
         const cmd = Array.isArray(params.command) ? params.command.join(' ') : String(params.command ?? '');
-        const rule = cmd ? 'codex:cmd:' + cmd : null;
+        const rule = cmd ? profile.rulePrefix + 'cmd:' + cmd : null;
         const title = 'command needs approval'; const message = [params.command, params.reason].filter(Boolean).join('\n');
         const respondYes = (forSession) => reply({ decision: forSession ? 'acceptForSession' : 'accept' });
         if (settle(rule, title, message, respondYes)) return;
@@ -252,7 +254,7 @@ function createCodexRuntime({ log } = {}) {
           yesNo(rule, respondYes, () => reply({ decision: 'decline' })));
       }
       case 'item/fileChange/requestApproval': {
-        const rule = 'codex:fileChange';
+        const rule = profile.rulePrefix + 'fileChange';
         const title = 'file change needs approval'; const message = [params.reason, params.grantRoot].filter(Boolean).join('\n') || 'apply the proposed file changes';
         const respondYes = (forSession) => reply({ decision: forSession ? 'acceptForSession' : 'accept' });
         if (settle(rule, title, message, respondYes)) return;
@@ -293,7 +295,7 @@ function createCodexRuntime({ log } = {}) {
   }
 
   const effortsIn = (m) => (m.supportedReasoningEfforts ?? []).map((e) => (e && typeof e === 'object' ? e.reasoningEffort : e)).filter((e) => typeof e === 'string');
-  const modelEntry = (m) => ({ provider: 'codex', id: m.model ?? m.id, name: m.displayName ?? m.model ?? m.id, reasoning: true, vision: true, efforts: effortsIn(m), defaultEffort: typeof m.defaultReasoningEffort === 'string' ? m.defaultReasoningEffort : null });
+  const modelEntry = (m) => ({ provider: profile.provider, id: m.model ?? m.id, name: m.displayName ?? m.model ?? m.id, reasoning: true, vision: true, efforts: effortsIn(m), defaultEffort: typeof m.defaultReasoningEffort === 'string' ? m.defaultReasoningEffort : null });
   // model id → the reasoning efforts it advertises, from model/list
   const effortsByModel = new Map();
   const noteEfforts = (r) => { for (const m of r?.data ?? []) effortsByModel.set(m.model ?? m.id, effortsIn(m)); };
@@ -335,7 +337,7 @@ function createCodexRuntime({ log } = {}) {
       const models = (r?.data ?? []).filter((m) => !m.hidden).map(modelEntry).map((m) => (configured && m.efforts.includes(configured) ? { ...m, defaultEffort: configured } : m));
       const def = (r?.data ?? []).find((m) => m.isDefault);
       defaultModel = def ? (def.model ?? def.id) : defaultModel;
-      return { installed: true, models, default: def ? `codex/${def.model ?? def.id}` : (models[0] ? `codex/${models[0].id}` : null) };
+      return { installed: true, models, default: def ? `${profile.prefix}${def.model ?? def.id}` : (models[0] ? `${profile.prefix}${models[0].id}` : null) };
     },
 
     async run(req, onEvent) {
@@ -347,7 +349,7 @@ function createCodexRuntime({ log } = {}) {
       const emit = (event) => { try { onEvent({ runId, event }); } catch { /* renderer gone */ } };
       const state = { runId, threadId: null, turnId: null, text: '', final: null, waiting: false, emit, end: null, done: null,
         // what this conversation already allowed for good (see README: `rule`)
-        allowRules: new Set(Array.isArray(req.allowRules) ? req.allowRules.filter((s) => typeof s === 'string' && s.startsWith('codex:')) : []) };
+        allowRules: new Set(Array.isArray(req.allowRules) ? req.allowRules.filter((s) => typeof s === 'string' && s.startsWith(profile.rulePrefix)) : []) };
       state.done = new Promise((resolve) => { state.end = (how) => { if (state.ended) return; state.ended = true; resolve(how); }; });
       runs.set(runId, state);
       void (async () => {
@@ -362,7 +364,7 @@ function createCodexRuntime({ log } = {}) {
           setTimeout(() => state.end('idle'), 5000);
         }, 15000);
         try {
-          const policy = await policyFor(cwd);
+          const policy = await policyFor(cwd, profile);
           const model = (req.model && typeof req.model === 'object' && req.model.id ? req.model.id : null) ?? await defaultModelId();
           let thread;
           const resumeId = req.sessionPath ? threadIdOf(req.sessionPath) : null;
@@ -371,7 +373,7 @@ function createCodexRuntime({ log } = {}) {
           else thread = (await send('thread/start', { cwd, ...policy, ...(model ? { model } : {}) })).thread;
           state.threadId = thread.id;
           byThread.set(thread.id, runId);
-          state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: 'codex', id: model, name: model } : null, cwd });
+          state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: profile.provider, id: model, name: model } : null, cwd });
           const before = await snapshotDir(cwd).catch(() => null);
           const input = [{ type: 'text', text: String(req.prompt ?? ''), text_elements: [] }];
           for (const img of Array.isArray(req.images) ? req.images : []) if (img && typeof img.data === 'string') input.push({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` });
@@ -380,7 +382,7 @@ function createCodexRuntime({ log } = {}) {
           state.turnId = started?.turn?.id ?? null;
           const how = await state.done;
           const ran = await turnEffortOf(thread.path);
-          if (ran) state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: 'codex', id: model, name: model } : null, cwd, effort: ran });
+          if (ran) state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: profile.provider, id: model, name: model } : null, cwd, effort: ran });
           if (before) {
             const after = await snapshotDir(cwd).catch(() => null);
             if (after) { const d = diffSnapshots(before, after); if (d.changed.length || d.added.length || d.removed.length || d.truncated) state.emit({ type: 'fs_changes', ...d }); }
@@ -425,4 +427,17 @@ function createCodexRuntime({ log } = {}) {
   };
 }
 
-module.exports = { createCodexRuntime, findCodex };
+const CODEX_PROFILE = {
+  provider: 'codex',
+  prefix: 'codex/',
+  bin: 'codex',
+  extraHomes: [path.join(os.homedir(), '.codex', 'bin')],
+  home: () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+  configFile: 'config.toml',
+  rulePrefix: 'codex:',
+  autoReview: true,
+};
+
+const createCodexRuntime = (opts) => createAppServerRuntime(CODEX_PROFILE, opts);
+
+module.exports = { createCodexRuntime, createAppServerRuntime, findCodex };
